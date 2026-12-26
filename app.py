@@ -49,7 +49,7 @@ async def ensure_http_client() -> tuple[aiohttp.ClientSession, core.BdTurboProxy
     )
     session = STATE["session"] or aiohttp.ClientSession(
         connector=connector,
-        timeout=aiohttp.ClientTimeout(total=15, connect=4.0),
+        timeout=aiohttp.ClientTimeout(total=6.0, connect=2.5),
     )
     STATE["pool"] = pool
     STATE["connector"] = connector
@@ -125,6 +125,38 @@ def _extract_accounts_from_payload(payload: Any, fallback_prefix: str, region: s
     return out
 
 
+async def _fetch_one_vercel(
+    session: aiohttp.ClientSession,
+    url: str,
+    params: Optional[Dict[str, Any]],
+    prefix: str,
+    region_u: str,
+) -> tuple[List[Dict[str, Any]], str]:
+    timeout = aiohttp.ClientTimeout(total=4.5, connect=2.0)
+    for method in ("GET", "POST"):
+        try:
+            async with session.request(
+                method,
+                url,
+                params=params or None,
+                json=params if method == "POST" else None,
+                timeout=timeout,
+            ) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    continue
+                try:
+                    data = json.loads(text)
+                except Exception:
+                    data = text
+                parsed = _extract_accounts_from_payload(data, prefix, region_u)
+                if parsed:
+                    return parsed, f"{method} OK ({len(parsed)})"
+        except Exception:
+            continue
+    return [], "no response"
+
+
 async def fetch_external_guest_accounts(
     session: aiohttp.ClientSession,
     region: str,
@@ -137,86 +169,101 @@ async def fetch_external_guest_accounts(
         region_u = "BD"
 
     url = f"{GUEST_GEN_API_BASE}/gen"
-    params: Dict[str, Any] = {"region": region_u, "count": count, "prefix": prefix}
+    params: Optional[Dict[str, Any]] = {"region": region_u, "count": count, "prefix": prefix}
     if shorthand_query:
         url = f"{GUEST_GEN_API_BASE}/gen?{shorthand_query}"
-        params = {}
+        params = None
 
-    last_note = "no response"
-    for method in ("GET", "POST"):
-        try:
-            async with session.request(
-                method,
-                url,
-                params=params or None,
-                json=params if method == "POST" else None,
-            ) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    last_note = f"{method} HTTP {resp.status}"
-                    continue
-                try:
-                    data = json.loads(text)
-                except Exception:
-                    data = text
-                parsed = _extract_accounts_from_payload(data, prefix, region_u)
-                if parsed:
-                    return parsed[:count], f"{method} OK ({len(parsed)})"
-                last_note = f"{method} 200 unparsed"
-        except Exception as exc:
-            last_note = f"{method} err: {exc}"
-    return [], last_note
+    # একসাথে count সংখ্যক কল (API যদি প্রতি কলে ১টা দেয় তবুও দ্রুত ৪টা পাবে)
+    tasks = [
+        asyncio.create_task(_fetch_one_vercel(session, url, params, f"{prefix}_{i + 1}", region_u))
+        for i in range(max(1, min(count, 4)))
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    merged: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    notes: List[str] = []
+    for res in results:
+        if isinstance(res, tuple):
+            rows, note = res
+            notes.append(note)
+            for r in rows:
+                if r["uid"] not in seen:
+                    seen.add(r["uid"])
+                    merged.append(r)
+                    if len(merged) >= count:
+                        return merged[:count], notes[0] if notes else "OK"
+
+    return merged[:count], notes[0] if notes else "empty"
 
 
-async def direct_garena_guest_register(
+async def direct_garena_guest_fast(
     session: aiohttp.ClientSession,
-    pool: core.BdTurboProxyPool,
     label_name: str,
     region: str = "BD",
 ) -> Optional[Dict[str, Any]]:
-    for _ in range(3):
-        proxy = await pool.acquire(session)
-        dev_uuid = str(uuid.uuid4())
-        password = hashlib.sha256(f"{label_name}:{dev_uuid}:{time.time()}:{random.random()}".encode()).hexdigest()[:16]
-        payload = {
-            "client_id": 100067,
-            "client_secret": core.GEN_HKEY,
-            "client_type": 2,
-            "device_id": f"02-{dev_uuid}",
-            "password": password,
-            "response_type": "token",
-        }
-        raw = json.dumps(payload, separators=(",", ":"))
-        sig = hmac.new(core.GEN_AKEY, raw.encode("utf-8"), hashlib.sha256).hexdigest()
-        headers = {
-            "User-Agent": f"GarenaMSDK/4.0.44(samsung SM-A155F;Android 13;{core.LANG};{region};)",
-            "Authorization": f"Signature {sig}",
-            "Accept": "application/json",
-            "Content-Type": "application/json; charset=utf-8",
-            "Host": "100067.connect.garena.com",
-        }
-        status, buf = await core._http(
-            session,
-            "POST",
-            "https://100067.connect.garena.com/api/v2/oauth/guest:register",
-            headers=headers,
-            data=raw.encode("utf-8"),
-            proxy=proxy,
-            timeout_sec=5.5,
-        )
-        if status == 200 and buf:
-            try:
-                data = json.loads(buf.decode("utf-8", errors="ignore"))
-                td = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
-                uid = str((td or {}).get("uid") or (td or {}).get("guest_uid") or "").strip()
-                pwd = str((td or {}).get("password") or password).strip()
-                if uid.isdigit() and len(uid) >= 5:
-                    return {"uid": uid, "password": pwd, "account_name": label_name, "region": region}
-            except Exception:
-                pass
-        if proxy:
-            await pool.mark_bad(proxy, hard=True)
+    dev_uuid = str(uuid.uuid4())
+    password = hashlib.sha256(f"{label_name}:{dev_uuid}:{time.time()}:{random.random()}".encode()).hexdigest()[:16]
+    payload = {
+        "client_id": 100067,
+        "client_secret": core.GEN_HKEY,
+        "client_type": 2,
+        "device_id": f"02-{dev_uuid}",
+        "password": password,
+        "response_type": "token",
+    }
+    raw = json.dumps(payload, separators=(",", ":"))
+    sig = hmac.new(core.GEN_AKEY, raw.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers = {
+        "User-Agent": f"GarenaMSDK/4.0.44(samsung SM-A155F;Android 13;{core.LANG};{region};)",
+        "Authorization": f"Signature {sig}",
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        "Host": "100067.connect.garena.com",
+    }
+    status, buf = await core._http(
+        session,
+        "POST",
+        "https://100067.connect.garena.com/api/v2/oauth/guest:register",
+        headers=headers,
+        data=raw.encode("utf-8"),
+        proxy=None,
+        timeout_sec=3.5,
+    )
+    if status == 200 and buf:
+        try:
+            data = json.loads(buf.decode("utf-8", errors="ignore"))
+            td = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+            uid = str((td or {}).get("uid") or (td or {}).get("guest_uid") or "").strip()
+            pwd = str((td or {}).get("password") or password).strip()
+            if uid.isdigit() and len(uid) >= 5:
+                return {"uid": uid, "password": pwd, "account_name": label_name, "region": region}
+        except Exception:
+            pass
     return None
+
+
+async def _activate_one_fast(
+    session: aiohttp.ClientSession,
+    pool: core.BdTurboProxyPool,
+    g: Dict[str, Any],
+) -> Dict[str, Any]:
+    if g.get("password"):
+        try:
+            acc = await asyncio.wait_for(
+                core.activate_bd_account(session, pool, g["uid"], g["password"]),
+                timeout=6.0,
+            )
+            if acc:
+                acc["name"] = g["account_name"]
+                acc["region"] = g["region"]
+                return acc
+        except Exception:
+            pass
+    g["account_id"] = g["uid"]
+    g["name"] = g["account_name"]
+    return g
 
 
 async def generate_named_accounts(
@@ -236,61 +283,66 @@ async def generate_named_accounts(
         prefix=clean_prefix,
         shorthand_query=shorthand_query,
     )
-
     source_note = f"vercel({ext_note})"
+
     if len(guests) < count:
-        if pool.count() < 10:
-            await pool.pre_generate(session, target_live=25)
         need = count - len(guests)
         fb_tasks = [
-            asyncio.create_task(direct_garena_guest_register(session, pool, f"{clean_prefix}_{len(guests) + i + 1}", region))
-            for i in range(need * 2)
+            asyncio.create_task(direct_garena_guest_fast(session, f"{clean_prefix}_{len(guests) + i + 1}", region))
+            for i in range(need)
         ]
         for r in await asyncio.gather(*fb_tasks):
             if r and all(x["uid"] != r["uid"] for x in guests):
                 guests.append(r)
-            if len(guests) >= count:
-                break
-        source_note += f" + fallback({len(guests)})"
+        if not guests:
+            txt_rows = core.load_accounts_from_txt(core.ACCOUNT_FILE)
+            for i, r in enumerate(txt_rows[:count]):
+                guests.append({
+                    "uid": r["uid"],
+                    "password": r["password"],
+                    "account_name": f"{clean_prefix}_{i + 1}",
+                    "region": region.upper(),
+                })
+        source_note += f" + fast_fb({len(guests)})"
 
     if not guests:
         return [], source_note
 
-    if pool.count() < 10:
-        await pool.pre_generate(session, target_live=25)
+    guests = guests[:count]
+    if job_info is not None:
+        job_info["accounts_generated"] = len(guests)
+        job_info["generated_accounts"] = [
+            {
+                "slot": i + 1,
+                "uid": g["uid"],
+                "name": g["account_name"],
+                "account_id": g["uid"],
+                "has_token": False,
+                "sent": 0,
+            }
+            for i, g in enumerate(guests)
+        ]
 
-    activated: List[Dict[str, Any]] = []
-    login_ok = 0
-    for idx, g in enumerate(guests[:count]):
-        acc = None
-        if g.get("password"):
-            acc = await core.activate_bd_account(session, pool, g["uid"], g["password"])
-        if acc:
-            acc["name"] = g["account_name"]
-            acc["region"] = g["region"]
-            activated.append(acc)
-            login_ok += 1
-        else:
-            g["account_id"] = g["uid"]
-            g["name"] = g["account_name"]
-            activated.append(g)
+    activated = await asyncio.gather(
+        *(_activate_one_fast(session, pool, g) for g in guests)
+    )
+    login_ok = sum(1 for a in activated if a.get("jwt_token"))
 
-        if job_info is not None:
-            job_info["accounts_generated"] = len(activated)
-            job_info["generated_accounts"] = [
-                {
-                    "slot": i + 1,
-                    "uid": a["uid"],
-                    "name": a["name"],
-                    "account_id": a.get("account_id"),
-                    "has_token": bool(a.get("jwt_token")),
-                    "sent": a.get("sent_count", 0),
-                }
-                for i, a in enumerate(activated)
-            ]
+    if job_info is not None:
+        job_info["generated_accounts"] = [
+            {
+                "slot": i + 1,
+                "uid": a["uid"],
+                "name": a["name"],
+                "account_id": a.get("account_id"),
+                "has_token": bool(a.get("jwt_token")),
+                "sent": 0,
+            }
+            for i, a in enumerate(activated)
+        ]
 
     STATE["total_generated"] += len(activated)
-    return activated, f"{source_note}, login_ok={login_ok}/{len(activated)}"
+    return list(activated), f"{source_note}, login_ok={login_ok}/{len(activated)}"
 
 
 async def send_from_account(
@@ -320,7 +372,7 @@ async def send_from_account(
                 )
             finally:
                 await core.close_writer_quiet(writer)
-        await asyncio.sleep(0.06)
+        await asyncio.sleep(0.05)
 
     acc["sent_count"] = local_counter[0]
     async with lock:
@@ -413,7 +465,7 @@ def _render_terget_ui(job_id: str, uid: str, account_name: str, region: str) -> 
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>S9X 4x Named Join Dispatch</title>
 <style>
-  :root {{ --bg:#f3f8ff; --card:#ffffff; --ink:#0f172a; --muted:#475569; --blue:#0284c7; --blue2:#2563eb; --line:#dbeafe; --ok:#16a34a; }}
+  :root {{ --bg:#f3f8ff; --card:#ffffff; --ink:#0f172a; --muted:#475569; --blue:#0284c7; --blue2:#2563eb; --line:#dbeafe; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }}
   .wrap {{ max-width:860px; margin:28px auto; padding:0 16px; }}
@@ -424,12 +476,12 @@ def _render_terget_ui(job_id: str, uid: str, account_name: str, region: str) -> 
   .done-dot {{ width:10px; height:10px; border-radius:50%; background:#4ade80; }}
   @keyframes spin {{ to {{ transform:rotate(360deg); }} }}
   .bar-wrap {{ width:100%; height:10px; background:rgba(255,255,255,.25); border-radius:999px; overflow:hidden; margin-top:16px; }}
-  .bar {{ height:100%; width:12%; background:linear-gradient(90deg,#bae6fd,#ffffff); border-radius:999px; transition:width .45s ease; }}
+  .bar {{ height:100%; width:18%; background:linear-gradient(90deg,#bae6fd,#ffffff); border-radius:999px; transition:width .35s ease; }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-top:16px; }}
   .card {{ background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; }}
   .acc-card {{ position:relative; overflow:hidden; transition:transform .2s ease, border-color .2s ease; }}
   .acc-card.active {{ border-color:var(--blue2); transform:translateY(-2px); }}
-  .acc-card.active::after {{ content:""; position:absolute; inset:0; background:linear-gradient(110deg,transparent 25%,rgba(56,189,248,.14) 50%,transparent 75%); animation:shimmer 1.4s infinite; }}
+  .acc-card.active::after {{ content:""; position:absolute; inset:0; background:linear-gradient(110deg,transparent 25%,rgba(56,189,248,.14) 50%,transparent 75%); animation:shimmer 1.2s infinite; }}
   @keyframes shimmer {{ from {{ transform:translateX(-100%); }} to {{ transform:translateX(100%); }} }}
   .label {{ font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }}
   .val {{ font-size:18px; font-weight:700; margin-top:4px; }}
@@ -464,7 +516,7 @@ def _render_terget_ui(job_id: str, uid: str, account_name: str, region: str) -> 
 
   <div class="card" style="margin-top:14px;">
     <div class="row">
-      <span class="mono" id="debugText">Connecting to generator...</span>
+      <span class="mono" id="debugText">Fetching from Vercel generator...</span>
       <a href="/job/{job_id}" class="mono" style="color:var(--blue2);text-decoration:none;">JSON Status</a>
     </div>
   </div>
@@ -516,24 +568,19 @@ async function poll() {{
     const spin = document.getElementById("spin");
 
     if (st === "generating_accounts") {{
-      bar.style.width = `${{Math.max(18, (job.accounts_generated || 0) * 15)}}%`;
+      bar.style.width = `${{Math.max(25, (job.accounts_generated || 0) * 20)}}%`;
       statusText.textContent = "Generating 4 Guest Accounts...";
     }} else if (st === "sending_invites") {{
-      bar.style.width = "76%";
+      bar.style.width = "80%";
       statusText.textContent = "Sending Join Requests...";
-    }} else if (st === "completed") {{
-      bar.style.width = "100%";
-      statusText.textContent = "Completed";
-      spin.className = "done-dot";
-      return;
     }} else {{
       bar.style.width = "100%";
-      statusText.textContent = st;
+      statusText.textContent = st === "completed" ? "Completed" : st;
       spin.className = "done-dot";
       return;
     }}
   }} catch (e) {{}}
-  setTimeout(poll, 900);
+  setTimeout(poll, 650);
 }}
 poll();
 </script>
@@ -543,8 +590,7 @@ poll();
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    session, pool = await ensure_http_client()
-    asyncio.create_task(pool.pre_generate(session, target_live=20))
+    await ensure_http_client()
     yield
     session = STATE.get("session")
     if session and not session.closed:
