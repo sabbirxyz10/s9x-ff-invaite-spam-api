@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: s9x-fff-join-request-api
+    name: s9x-ff-invaite-spam-api
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
