@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 import bot as core
 
@@ -153,7 +153,7 @@ async def fetch_external_guest_accounts(
             ) as resp:
                 text = await resp.text()
                 if resp.status != 200:
-                    last_note = f"{method} HTTP {resp.status}: {text[:120]}"
+                    last_note = f"{method} HTTP {resp.status}"
                     continue
                 try:
                     data = json.loads(text)
@@ -162,7 +162,7 @@ async def fetch_external_guest_accounts(
                 parsed = _extract_accounts_from_payload(data, prefix, region_u)
                 if parsed:
                     return parsed[:count], f"{method} OK ({len(parsed)})"
-                last_note = f"{method} 200 but unparsed: {text[:120]}"
+                last_note = f"{method} 200 unparsed"
         except Exception as exc:
             last_note = f"{method} err: {exc}"
     return [], last_note
@@ -224,6 +224,7 @@ async def generate_named_accounts(
     count: int = DEFAULT_COUNT,
     region: str = "BD",
     shorthand_query: Optional[str] = None,
+    job_info: Optional[Dict[str, Any]] = None,
 ) -> tuple[List[Dict[str, Any]], str]:
     session, pool = await ensure_http_client()
     clean_prefix = "".join(ch for ch in (account_name or "S9X") if ch.isalnum() or ch in ("_", "-")).strip("_-") or "S9X"
@@ -250,7 +251,7 @@ async def generate_named_accounts(
                 guests.append(r)
             if len(guests) >= count:
                 break
-        source_note += f" + garena_fallback({len(guests)})"
+        source_note += f" + fallback({len(guests)})"
 
     if not guests:
         return [], source_note
@@ -260,7 +261,7 @@ async def generate_named_accounts(
 
     activated: List[Dict[str, Any]] = []
     login_ok = 0
-    for g in guests[:count]:
+    for idx, g in enumerate(guests[:count]):
         acc = None
         if g.get("password"):
             acc = await core.activate_bd_account(session, pool, g["uid"], g["password"])
@@ -273,6 +274,20 @@ async def generate_named_accounts(
             g["account_id"] = g["uid"]
             g["name"] = g["account_name"]
             activated.append(g)
+
+        if job_info is not None:
+            job_info["accounts_generated"] = len(activated)
+            job_info["generated_accounts"] = [
+                {
+                    "slot": i + 1,
+                    "uid": a["uid"],
+                    "name": a["name"],
+                    "account_id": a.get("account_id"),
+                    "has_token": bool(a.get("jwt_token")),
+                    "sent": a.get("sent_count", 0),
+                }
+                for i, a in enumerate(activated)
+            ]
 
     STATE["total_generated"] += len(activated)
     return activated, f"{source_note}, login_ok={login_ok}/{len(activated)}"
@@ -307,16 +322,16 @@ async def send_from_account(
                 await core.close_writer_quiet(writer)
         await asyncio.sleep(0.06)
 
+    acc["sent_count"] = local_counter[0]
     async with lock:
         sent_counter[0] += local_counter[0]
 
 
-async def run_named_four_invite(
+async def start_named_four_invite(
     target_uid: int,
     account_name: str,
     region: str = "BD",
     batches: int = 2,
-    wait_mode: bool = False,
 ) -> Dict[str, Any]:
     if not STATE["enabled"]:
         raise HTTPException(status_code=503, detail="API is currently OFF (UP_MODE=false)")
@@ -330,10 +345,12 @@ async def run_named_four_invite(
         "generator_api": GUEST_GEN_API_BASE,
         "accounts_requested": DEFAULT_COUNT,
         "accounts_generated": 0,
+        "generated_accounts": [],
         "sent": 0,
         "debug": "",
         "status": "generating_accounts",
         "started_at": int(time.time()),
+        "finished_at": None,
     }
     STATE["active_jobs"][job_id] = job_info
 
@@ -343,46 +360,185 @@ async def run_named_four_invite(
                 account_name=account_name,
                 count=DEFAULT_COUNT,
                 region=region,
+                job_info=job_info,
             )
             job_info["debug"] = debug_note
-            job_info["accounts_generated"] = len(accounts)
-            job_info["generated_accounts"] = [
-                {
-                    "uid": a["uid"],
-                    "name": a["name"],
-                    "account_id": a.get("account_id"),
-                    "has_token": bool(a.get("jwt_token")),
-                }
-                for a in accounts
-            ]
             if not accounts:
-                job_info["status"] = "failed: no accounts generated"
+                job_info["status"] = "failed"
                 return
 
             login_ready = [a for a in accounts if a.get("jwt_token") and a.get("aes_ak")]
             if not login_ready:
-                job_info["status"] = "generated_only: MajorLogin/token failed (check /status debug)"
+                job_info["status"] = "generated_only"
                 return
 
             job_info["status"] = "sending_invites"
             sent_counter = [0]
             lock = asyncio.Lock()
-            await asyncio.gather(
-                *(send_from_account(acc, target_uid, batches, sent_counter, lock) for acc in login_ready)
-            )
+
+            async def _tracked(acc: Dict[str, Any]) -> None:
+                await send_from_account(acc, target_uid, batches, sent_counter, lock)
+                job_info["sent"] = sent_counter[0]
+                job_info["generated_accounts"] = [
+                    {
+                        "slot": i + 1,
+                        "uid": a["uid"],
+                        "name": a["name"],
+                        "account_id": a.get("account_id"),
+                        "has_token": bool(a.get("jwt_token")),
+                        "sent": a.get("sent_count", 0),
+                    }
+                    for i, a in enumerate(accounts)
+                ]
+
+            await asyncio.gather(*(_tracked(acc) for acc in login_ready))
             job_info["sent"] = sent_counter[0]
             STATE["total_sent"] += sent_counter[0]
             job_info["status"] = "completed"
         except Exception as exc:
-            job_info["status"] = f"error: {exc}"
+            job_info["debug"] = str(exc)
+            job_info["status"] = "error"
         finally:
             job_info["finished_at"] = int(time.time())
 
-    task = asyncio.create_task(_worker())
-    if wait_mode:
-        await task
-        return {"ok": True, "job": job_info}
-    return {"ok": True, "queued": True, "job": job_info}
+    asyncio.create_task(_worker())
+    return job_info
+
+
+def _render_terget_ui(job_id: str, uid: str, account_name: str, region: str) -> str:
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>S9X 4x Named Join Dispatch</title>
+<style>
+  :root {{ --bg:#f3f8ff; --card:#ffffff; --ink:#0f172a; --muted:#475569; --blue:#0284c7; --blue2:#2563eb; --line:#dbeafe; --ok:#16a34a; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }}
+  .wrap {{ max-width:860px; margin:28px auto; padding:0 16px; }}
+  .hero {{ background:linear-gradient(135deg,var(--blue),var(--blue2)); color:#fff; padding:24px; border-radius:18px; box-shadow:0 12px 30px rgba(37,99,235,.18); }}
+  .row {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }}
+  .pill {{ display:inline-flex; align-items:center; gap:8px; background:rgba(255,255,255,.18); padding:6px 12px; border-radius:999px; font-size:13px; font-weight:600; }}
+  .spinner {{ width:14px; height:14px; border:2px solid rgba(255,255,255,.4); border-top-color:#fff; border-radius:50%; animation:spin .8s linear infinite; }}
+  .done-dot {{ width:10px; height:10px; border-radius:50%; background:#4ade80; }}
+  @keyframes spin {{ to {{ transform:rotate(360deg); }} }}
+  .bar-wrap {{ width:100%; height:10px; background:rgba(255,255,255,.25); border-radius:999px; overflow:hidden; margin-top:16px; }}
+  .bar {{ height:100%; width:12%; background:linear-gradient(90deg,#bae6fd,#ffffff); border-radius:999px; transition:width .45s ease; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-top:16px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; }}
+  .acc-card {{ position:relative; overflow:hidden; transition:transform .2s ease, border-color .2s ease; }}
+  .acc-card.active {{ border-color:var(--blue2); transform:translateY(-2px); }}
+  .acc-card.active::after {{ content:""; position:absolute; inset:0; background:linear-gradient(110deg,transparent 25%,rgba(56,189,248,.14) 50%,transparent 75%); animation:shimmer 1.4s infinite; }}
+  @keyframes shimmer {{ from {{ transform:translateX(-100%); }} to {{ transform:translateX(100%); }} }}
+  .label {{ font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }}
+  .val {{ font-size:18px; font-weight:700; margin-top:4px; }}
+  .mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; color:var(--muted); }}
+  .badge {{ display:inline-block; font-size:12px; font-weight:600; padding:3px 9px; border-radius:999px; background:#eff6ff; color:#1d4ed8; }}
+  .badge.ok {{ background:#dcfce7; color:#15803d; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="row">
+      <div>
+        <h2 style="margin:0;">S9X 4x Named Join Dispatch</h2>
+        <div style="opacity:.92;font-size:14px;margin-top:4px;">Target UID: <b>{uid}</b> &middot; Prefix: <b>{account_name}</b> &middot; Region: <b>{region}</b></div>
+      </div>
+      <div class="pill" id="statusPill">
+        <span class="spinner" id="spin"></span>
+        <span id="statusText">Generating 4 Accounts...</span>
+      </div>
+    </div>
+    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Accounts Ready</div><div class="val" id="genCount">0 / 4</div></div>
+    <div class="card"><div class="label">Requests Dispatched</div><div class="val" id="sentCount">0</div></div>
+    <div class="card"><div class="label">Job ID</div><div class="mono" style="margin-top:6px;">{job_id}</div></div>
+  </div>
+
+  <div class="grid" id="slots"></div>
+
+  <div class="card" style="margin-top:14px;">
+    <div class="row">
+      <span class="mono" id="debugText">Connecting to generator...</span>
+      <a href="/job/{job_id}" class="mono" style="color:var(--blue2);text-decoration:none;">JSON Status</a>
+    </div>
+  </div>
+</div>
+
+<script>
+const jobId = {json.dumps(job_id)};
+const prefix = {json.dumps(account_name)};
+
+function renderSlots(accounts, status) {{
+  const el = document.getElementById("slots");
+  let html = "";
+  for (let i = 0; i < 4; i++) {{
+    const a = accounts[i];
+    const active = status === "sending_invites" && a && a.has_token;
+    const done = status === "completed" && a && a.has_token;
+    html += `
+      <div class="card acc-card ${{active ? "active" : ""}}">
+        <div class="row">
+          <span class="badge ${{done ? "ok" : ""}}">Slot #${{i + 1}}</span>
+          <span class="mono">${{a ? (a.has_token ? "READY" : "GEN") : "WAITING"}}</span>
+        </div>
+        <div class="val" style="margin-top:10px;">${{a ? a.name : prefix + "_" + (i + 1)}}</div>
+        <div class="mono">UID: ${{a ? a.uid : "---"}}</div>
+        <div class="mono">Sent: ${{a ? (a.sent || 0) : 0}}</div>
+      </div>`;
+  }}
+  el.innerHTML = html;
+}}
+
+renderSlots([], "generating_accounts");
+
+async function poll() {{
+  try {{
+    const res = await fetch("/job/" + encodeURIComponent(jobId), {{ cache: "no-store" }});
+    if (!res.ok) return;
+    const data = await res.json();
+    const job = data.job || data;
+    const accs = job.generated_accounts || [];
+    const st = job.status || "running";
+
+    document.getElementById("genCount").textContent = `${{job.accounts_generated || 0}} / 4`;
+    document.getElementById("sentCount").textContent = String(job.sent || 0);
+    document.getElementById("debugText").textContent = job.debug || st;
+    renderSlots(accs, st);
+
+    const bar = document.getElementById("bar");
+    const statusText = document.getElementById("statusText");
+    const spin = document.getElementById("spin");
+
+    if (st === "generating_accounts") {{
+      bar.style.width = `${{Math.max(18, (job.accounts_generated || 0) * 15)}}%`;
+      statusText.textContent = "Generating 4 Guest Accounts...";
+    }} else if (st === "sending_invites") {{
+      bar.style.width = "76%";
+      statusText.textContent = "Sending Join Requests...";
+    }} else if (st === "completed") {{
+      bar.style.width = "100%";
+      statusText.textContent = "Completed";
+      spin.className = "done-dot";
+      return;
+    }} else {{
+      bar.style.width = "100%";
+      statusText.textContent = st;
+      spin.className = "done-dot";
+      return;
+    }}
+  }} catch (e) {{}}
+  setTimeout(poll, 900);
+}}
+poll();
+</script>
+</body>
+</html>"""
 
 
 @asynccontextmanager
@@ -439,7 +595,7 @@ async def home(request: Request) -> str:
   <div class="card">
     <b>API Usage</b>
     <pre>{base_url}/gen?region=BD&amp;count=4&amp;prefix=S9X
-{base_url}/terget?uid=19404050564&amp;account_name=S9X&amp;wait=true</pre>
+{base_url}/terget?uid=19404050564&amp;account_name=S9X</pre>
   </div>
   <div class="card">
     <b>Supported Regions</b>
@@ -495,17 +651,27 @@ async def terget(
     account_name: str = Query("S9X", min_length=1, max_length=24),
     region: str = Query("BD"),
     batches: int = Query(2, ge=1, le=10),
-    wait: bool = Query(False),
-) -> Dict[str, Any]:
+    format: str = Query("html"),
+):
     if not uid.isdigit():
         raise HTTPException(status_code=400, detail="uid must be numeric")
-    return await run_named_four_invite(
+    job = await start_named_four_invite(
         target_uid=int(uid),
         account_name=account_name,
         region=region,
         batches=batches,
-        wait_mode=wait,
     )
+    if format.lower() == "json":
+        return JSONResponse({"ok": True, "job": job})
+    return HTMLResponse(_render_terget_ui(job["job_id"], uid, account_name, region.upper()))
+
+
+@app.get("/job/{job_id}")
+async def get_job(job_id: str) -> Dict[str, Any]:
+    job = STATE["active_jobs"].get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return {"ok": True, "job": job}
 
 
 @app.post("/toggle")
