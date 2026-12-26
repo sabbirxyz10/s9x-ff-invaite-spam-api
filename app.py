@@ -1,8 +1,13 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import os
+import random
 import re
 import socket
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
@@ -53,25 +58,44 @@ async def ensure_http_client() -> tuple[aiohttp.ClientSession, core.BdTurboProxy
 
 
 def _extract_accounts_from_payload(payload: Any, fallback_prefix: str, region: str) -> List[Dict[str, Any]]:
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            lines = [ln.strip() for ln in payload.splitlines() if ln.strip()]
+            out: List[Dict[str, Any]] = []
+            for idx, ln in enumerate(lines):
+                parts = [p.strip() for p in re.split(r"[:|,\s]+", ln) if p.strip()]
+                if len(parts) >= 2 and parts[0].isdigit():
+                    out.append({
+                        "uid": parts[0],
+                        "password": parts[1],
+                        "account_name": f"{fallback_prefix}_{idx + 1}",
+                        "region": region,
+                    })
+            return out
+
     items: List[Any] = []
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
-        for key in ("accounts", "data", "guests", "result", "items"):
+        for key in ("accounts", "data", "guests", "result", "items", "guest_accounts"):
             val = payload.get(key)
             if isinstance(val, list):
                 items = val
                 break
             if isinstance(val, dict):
-                if isinstance(val.get("accounts"), list):
-                    items = val["accounts"]
-                    break
-                items = [val]
+                for sub_key in ("accounts", "guests", "items"):
+                    if isinstance(val.get(sub_key), list):
+                        items = val[sub_key]
+                        break
+                if not items and ("uid" in val or "guest_uid" in val or "id" in val):
+                    items = [val]
                 break
         if not items and ("uid" in payload or "guest_uid" in payload):
             items = [payload]
 
-    out: List[Dict[str, Any]] = []
+    out = []
     for idx, row in enumerate(items):
         if isinstance(row, str):
             parts = [p.strip() for p in re.split(r"[:|,\s]+", row) if p.strip()]
@@ -85,7 +109,12 @@ def _extract_accounts_from_payload(payload: Any, fallback_prefix: str, region: s
         elif isinstance(row, dict):
             uid = str(row.get("uid") or row.get("guest_uid") or row.get("id") or "").strip()
             pwd = str(row.get("password") or row.get("pass") or row.get("pwd") or "").strip()
-            name = str(row.get("name") or row.get("account_name") or row.get("prefix") or f"{fallback_prefix}_{idx + 1}").strip()
+            name = str(
+                row.get("name")
+                or row.get("account_name")
+                or row.get("prefix")
+                or f"{fallback_prefix}_{idx + 1}"
+            ).strip()
             if uid.isdigit() and len(uid) >= 5:
                 out.append({
                     "uid": uid,
@@ -102,37 +131,92 @@ async def fetch_external_guest_accounts(
     count: int,
     prefix: str,
     shorthand_query: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+) -> tuple[List[Dict[str, Any]], str]:
     region_u = (region or "BD").upper()
     if region_u not in SUPPORTED_REGIONS:
         region_u = "BD"
 
     url = f"{GUEST_GEN_API_BASE}/gen"
-    params: Dict[str, Any] = {
-        "region": region_u,
-        "count": count,
-        "prefix": prefix,
-    }
+    params: Dict[str, Any] = {"region": region_u, "count": count, "prefix": prefix}
     if shorthand_query:
         url = f"{GUEST_GEN_API_BASE}/gen?{shorthand_query}"
         params = {}
 
+    last_note = "no response"
     for method in ("GET", "POST"):
         try:
-            async with session.request(method, url, params=params or None, json=params if method == "POST" else None) as resp:
-                if resp.status != 200:
-                    continue
+            async with session.request(
+                method,
+                url,
+                params=params or None,
+                json=params if method == "POST" else None,
+            ) as resp:
                 text = await resp.text()
+                if resp.status != 200:
+                    last_note = f"{method} HTTP {resp.status}: {text[:120]}"
+                    continue
                 try:
-                    data = await resp.json(content_type=None)
+                    data = json.loads(text)
                 except Exception:
                     data = text
                 parsed = _extract_accounts_from_payload(data, prefix, region_u)
                 if parsed:
-                    return parsed[:count]
-        except Exception:
-            continue
-    return []
+                    return parsed[:count], f"{method} OK ({len(parsed)})"
+                last_note = f"{method} 200 but unparsed: {text[:120]}"
+        except Exception as exc:
+            last_note = f"{method} err: {exc}"
+    return [], last_note
+
+
+async def direct_garena_guest_register(
+    session: aiohttp.ClientSession,
+    pool: core.BdTurboProxyPool,
+    label_name: str,
+    region: str = "BD",
+) -> Optional[Dict[str, Any]]:
+    for _ in range(3):
+        proxy = await pool.acquire(session)
+        dev_uuid = str(uuid.uuid4())
+        password = hashlib.sha256(f"{label_name}:{dev_uuid}:{time.time()}:{random.random()}".encode()).hexdigest()[:16]
+        payload = {
+            "client_id": 100067,
+            "client_secret": core.GEN_HKEY,
+            "client_type": 2,
+            "device_id": f"02-{dev_uuid}",
+            "password": password,
+            "response_type": "token",
+        }
+        raw = json.dumps(payload, separators=(",", ":"))
+        sig = hmac.new(core.GEN_AKEY, raw.encode("utf-8"), hashlib.sha256).hexdigest()
+        headers = {
+            "User-Agent": f"GarenaMSDK/4.0.44(samsung SM-A155F;Android 13;{core.LANG};{region};)",
+            "Authorization": f"Signature {sig}",
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "Host": "100067.connect.garena.com",
+        }
+        status, buf = await core._http(
+            session,
+            "POST",
+            "https://100067.connect.garena.com/api/v2/oauth/guest:register",
+            headers=headers,
+            data=raw.encode("utf-8"),
+            proxy=proxy,
+            timeout_sec=5.5,
+        )
+        if status == 200 and buf:
+            try:
+                data = json.loads(buf.decode("utf-8", errors="ignore"))
+                td = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+                uid = str((td or {}).get("uid") or (td or {}).get("guest_uid") or "").strip()
+                pwd = str((td or {}).get("password") or password).strip()
+                if uid.isdigit() and len(uid) >= 5:
+                    return {"uid": uid, "password": pwd, "account_name": label_name, "region": region}
+            except Exception:
+                pass
+        if proxy:
+            await pool.mark_bad(proxy, hard=True)
+    return None
 
 
 async def generate_named_accounts(
@@ -140,11 +224,11 @@ async def generate_named_accounts(
     count: int = DEFAULT_COUNT,
     region: str = "BD",
     shorthand_query: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+) -> tuple[List[Dict[str, Any]], str]:
     session, pool = await ensure_http_client()
-    clean_prefix = "".join(ch for ch in (account_name or "SABBIR") if ch.isalnum() or ch in ("_", "-")).strip("_-") or "SABBIR"
+    clean_prefix = "".join(ch for ch in (account_name or "S9X") if ch.isalnum() or ch in ("_", "-")).strip("_-") or "S9X"
 
-    guests = await fetch_external_guest_accounts(
+    guests, ext_note = await fetch_external_guest_accounts(
         session=session,
         region=region,
         count=count,
@@ -152,26 +236,31 @@ async def generate_named_accounts(
         shorthand_query=shorthand_query,
     )
 
-    if not guests:
-        fallback_rows = core.load_accounts_from_txt(core.ACCOUNT_FILE)
-        guests = [
-            {
-                "uid": r["uid"],
-                "password": r["password"],
-                "account_name": f"{clean_prefix}_{i + 1}",
-                "region": region.upper(),
-            }
-            for i, r in enumerate(fallback_rows[:count])
+    source_note = f"vercel({ext_note})"
+    if len(guests) < count:
+        if pool.count() < 10:
+            await pool.pre_generate(session, target_live=25)
+        need = count - len(guests)
+        fb_tasks = [
+            asyncio.create_task(direct_garena_guest_register(session, pool, f"{clean_prefix}_{len(guests) + i + 1}", region))
+            for i in range(need * 2)
         ]
+        for r in await asyncio.gather(*fb_tasks):
+            if r and all(x["uid"] != r["uid"] for x in guests):
+                guests.append(r)
+            if len(guests) >= count:
+                break
+        source_note += f" + garena_fallback({len(guests)})"
 
     if not guests:
-        return []
+        return [], source_note
 
     if pool.count() < 10:
         await pool.pre_generate(session, target_live=25)
 
     activated: List[Dict[str, Any]] = []
-    for g in guests:
+    login_ok = 0
+    for g in guests[:count]:
         acc = None
         if g.get("password"):
             acc = await core.activate_bd_account(session, pool, g["uid"], g["password"])
@@ -179,13 +268,14 @@ async def generate_named_accounts(
             acc["name"] = g["account_name"]
             acc["region"] = g["region"]
             activated.append(acc)
+            login_ok += 1
         else:
             g["account_id"] = g["uid"]
             g["name"] = g["account_name"]
             activated.append(g)
 
     STATE["total_generated"] += len(activated)
-    return activated
+    return activated, f"{source_note}, login_ok={login_ok}/{len(activated)}"
 
 
 async def send_from_account(
@@ -232,7 +322,7 @@ async def run_named_four_invite(
         raise HTTPException(status_code=503, detail="API is currently OFF (UP_MODE=false)")
 
     job_id = f"{target_uid}_{int(time.time() * 1000)}"
-    job_info = {
+    job_info: Dict[str, Any] = {
         "job_id": job_id,
         "target_uid": target_uid,
         "account_name": account_name,
@@ -241,6 +331,7 @@ async def run_named_four_invite(
         "accounts_requested": DEFAULT_COUNT,
         "accounts_generated": 0,
         "sent": 0,
+        "debug": "",
         "status": "generating_accounts",
         "started_at": int(time.time()),
     }
@@ -248,25 +339,36 @@ async def run_named_four_invite(
 
     async def _worker() -> None:
         try:
-            accounts = await generate_named_accounts(
+            accounts, debug_note = await generate_named_accounts(
                 account_name=account_name,
                 count=DEFAULT_COUNT,
                 region=region,
             )
+            job_info["debug"] = debug_note
             job_info["accounts_generated"] = len(accounts)
             job_info["generated_accounts"] = [
-                {"uid": a["uid"], "name": a["name"], "account_id": a.get("account_id")}
+                {
+                    "uid": a["uid"],
+                    "name": a["name"],
+                    "account_id": a.get("account_id"),
+                    "has_token": bool(a.get("jwt_token")),
+                }
                 for a in accounts
             ]
             if not accounts:
-                job_info["status"] = "failed: guest generator returned no accounts"
+                job_info["status"] = "failed: no accounts generated"
+                return
+
+            login_ready = [a for a in accounts if a.get("jwt_token") and a.get("aes_ak")]
+            if not login_ready:
+                job_info["status"] = "generated_only: MajorLogin/token failed (check /status debug)"
                 return
 
             job_info["status"] = "sending_invites"
             sent_counter = [0]
             lock = asyncio.Lock()
             await asyncio.gather(
-                *(send_from_account(acc, target_uid, batches, sent_counter, lock) for acc in accounts)
+                *(send_from_account(acc, target_uid, batches, sent_counter, lock) for acc in login_ready)
             )
             job_info["sent"] = sent_counter[0]
             STATE["total_sent"] += sent_counter[0]
@@ -336,9 +438,8 @@ async def home(request: Request) -> str:
   </div>
   <div class="card">
     <b>API Usage</b>
-    <pre>{base_url}/gen?region=BD&amp;count=4&amp;prefix=SABBIR
-{base_url}/gen?BD=count1
-{base_url}/terget?uid=9135193976&amp;account_name=SABBIR</pre>
+    <pre>{base_url}/gen?region=BD&amp;count=4&amp;prefix=S9X
+{base_url}/terget?uid=19404050564&amp;account_name=S9X&amp;wait=true</pre>
   </div>
   <div class="card">
     <b>Supported Regions</b>
@@ -360,7 +461,7 @@ async def gen_accounts(
     request: Request,
     region: str = Query("BD"),
     count: int = Query(4, ge=1, le=20),
-    prefix: str = Query("SABBIR"),
+    prefix: str = Query("S9X"),
 ) -> Dict[str, Any]:
     if not STATE["enabled"]:
         raise HTTPException(status_code=503, detail="API is currently OFF")
@@ -370,7 +471,7 @@ async def gen_accounts(
     if re.search(r"(BD|IND|PK|SG|ID|ME|TH|EU|US|SAC|LK|VN|BR|NA|CIS)=count\d+", raw_qs, re.I):
         shorthand = raw_qs
 
-    accs = await generate_named_accounts(
+    accs, note = await generate_named_accounts(
         account_name=prefix,
         count=count,
         region=region,
@@ -379,6 +480,7 @@ async def gen_accounts(
     return {
         "ok": True,
         "upstream": GUEST_GEN_API_BASE,
+        "debug": note,
         "region": region.upper(),
         "prefix": prefix,
         "count": len(accs),
@@ -390,7 +492,7 @@ async def gen_accounts(
 @app.get("/target")
 async def terget(
     uid: str = Query(..., min_length=5, max_length=20),
-    account_name: str = Query("SABBIR", min_length=1, max_length=24),
+    account_name: str = Query("S9X", min_length=1, max_length=24),
     region: str = Query("BD"),
     batches: int = Query(2, ge=1, le=10),
     wait: bool = Query(False),
